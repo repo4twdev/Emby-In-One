@@ -78,10 +78,11 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// continuation, merged follower, fresh build) and how long the build
 	// itself took, so a slow page can be attributed without guessing.
 	listingStart := time.Now()
+	var slotWaitMs int64
 	logListing := func(mode string, buildMs int64, total int) {
 		if a.Logger != nil {
-			a.Logger.Infof("listing path=%s start=%d limit=%d mode=%s build_ms=%d total_ms=%d members=%d",
-				listing.Path, start, limit, mode, buildMs, time.Since(listingStart).Milliseconds(), total)
+			a.Logger.Infof("listing path=%s start=%d limit=%d mode=%s wait_ms=%d build_ms=%d total_ms=%d members=%d",
+				listing.Path, start, limit, mode, slotWaitMs, buildMs, time.Since(listingStart).Milliseconds(), total)
 		}
 	}
 
@@ -115,6 +116,19 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if listing.Build == nil {
 		return false
 	}
+	// A first page that repeats within a short window (the web client's
+	// virtual list re-issues start=0 while scrolling, and home rows refetch
+	// on every navigation) reuses the round built seconds ago instead of
+	// queueing for a build slot to collect the identical listing again.
+	// Measured 2026-12-21: builds took 200-700ms but first pages waited
+	// 7-12s in total, almost all of it slot queueing behind other
+	// first-page builds. Only complete rounds are reused; see
+	// LookupImplicitFresh.
+	if view, status := a.catalogBrowse.LookupImplicitFresh(request, start, limit, catalogBrowseFirstPageReuse); status == catalogBrowseOK {
+		a.writeCatalogBrowseView(w, r, view)
+		logListing("build-reused", 0, view.Total)
+		return true
+	}
 	// A first page (no round id, offset 0) is a new round: every request starts
 	// one, which is exactly how an explicit refresh is expressed. Two concurrent
 	// creations of the *same* identity must not collect the listing twice, so the
@@ -122,7 +136,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// round; build concurrency itself is capped and a bounded wait that expires is
 	// a retryable refusal rather than an unbounded queue (review C-03).
 	buildKey := catalogBrowseBuildKey(request)
+	beginStart := time.Now()
 	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
+	slotWaitMs = time.Since(beginStart).Milliseconds()
 	if refused {
 		logListing("build-slot-refused", 0, 0)
 		a.writeCatalogBrowseBusy(w, "slot-refused")

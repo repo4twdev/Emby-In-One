@@ -670,6 +670,42 @@ func (s *catalogBrowseStore) LookupImplicit(req catalogBrowseRequest, start, lim
 	return view, catalogBrowseOK
 }
 
+// LookupImplicitFresh resolves the active implicit round only when it was
+// built within maxAge and is complete. Web clients re-issue first-page
+// requests (start=0) while scrolling instead of paging with StartIndex, and
+// every such request used to start a brand-new round build, queueing behind
+// the build-slot ceiling while the identical round from seconds earlier sat
+// in the store. Reusing it for a short window turns those repeats into
+// frozen-page reads; an explicit refresh older than maxAge still rebuilds,
+// and an incomplete round is never reused so a grace-truncated tail is not
+// pinned.
+func (s *catalogBrowseStore) LookupImplicitFresh(req catalogBrowseRequest, start, limit int, maxAge time.Duration) (catalogBrowseView, catalogBrowseStatus) {
+	key := catalogBrowseImplicitKey(req)
+	view, members, status := s.resolveWindow(req, start, limit, func() (*catalogBrowseSnapshot, catalogBrowseStatus) {
+		id, ok := s.implicit[key]
+		if !ok {
+			return nil, catalogBrowseRequired
+		}
+		snap, ok := s.entries[id]
+		if !ok {
+			delete(s.implicit, key)
+			return nil, catalogBrowseExpired
+		}
+		if snap.incomplete || s.nowTime().Sub(snap.createdAt) > maxAge {
+			return nil, catalogBrowseRequired
+		}
+		return snap, catalogBrowseOK
+	})
+	if status == catalogBrowseOK {
+		view, status = decodedPage(view, members)
+	}
+	s.noteLookup(status == catalogBrowseOK)
+	if status != catalogBrowseOK {
+		return catalogBrowseView{}, status
+	}
+	return view, catalogBrowseOK
+}
+
 func (s *catalogBrowseStore) lookupImplicitWindow(req catalogBrowseRequest, start, limit int) (catalogBrowseView, []catalogBrowseMember, catalogBrowseStatus) {
 	key := catalogBrowseImplicitKey(req)
 	return s.resolveWindow(req, start, limit, func() (*catalogBrowseSnapshot, catalogBrowseStatus) {
@@ -772,7 +808,16 @@ const (
 	// wait for a slot with a bounded timeout and otherwise receive a retryable
 	// refusal, so a burst of first pages cannot multiply the upstream cost or
 	// drive the round store to evict every other reader's round.
-	catalogBrowseMaxConcurrentBuilds = 2
+	// Raised 2 -> 4 after field measurement (2026-12-21, 2-core/2GB host):
+	// individual builds took 200-700ms, but a burst of distinct first pages
+	// (home rows + library entry, all start=0) queued 7-12s behind the two
+	// slots. Four builds still bound heap (each holds one decoded candidate
+	// set, scan-capped) while halving queue depth; first-page round reuse
+	// removes most repeat builds before they reach the slots at all.
+	catalogBrowseMaxConcurrentBuilds = 4
+	// catalogBrowseFirstPageReuse is how long a repeated first page may be
+	// answered from the round built moments earlier instead of rebuilding.
+	catalogBrowseFirstPageReuse = 30 * time.Second
 	// catalogBrowseBuildWait bounds both waits one first page may spend: waiting
 	// for a build slot, and waiting for an equivalent in-flight build it merged
 	// into. A request never blocks on another user's build indefinitely.
