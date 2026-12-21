@@ -736,16 +736,13 @@ func (a *App) runCatalogFetchTasks(ctx context.Context, reqCtx *RequestContext, 
 	if reqCtx != nil && reqCtx.Parental != nil && reqCtx.Parental.restricted() {
 		grace = 0
 	}
-	// A pagedScan upstream answers in several sequential pages; an early grace
-	// return would hand back only the fast servers' first page and silently drop
-	// the paging server's tail (plan §6.2). Wait for every task (bounded by the
-	// global timeout) whenever any participating upstream pages.
-	for _, client := range clients {
-		if client.Config.PagedScan {
-			grace = 0
-			break
-		}
-	}
+	// A pagedScan upstream answers in several sequential 200-row pages, so
+	// waiting for it makes a merged library browse as slow as its slowest
+	// paging peer (up to scan/200 serial round trips) even when the library
+	// the user opened already answered. Keep the ordinary grace period: the
+	// late task keeps filling its catalog snapshot in the background, the
+	// answer is marked incomplete, and a later equivalent request reads the
+	// retained prefix instead of starting over.
 	results, report := a.aggregateUpstreamsWithReport(ctx, aggregationConfig{
 		gracePeriod:   grace,
 		globalTimeout: globalTimeout,

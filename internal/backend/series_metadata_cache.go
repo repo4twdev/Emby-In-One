@@ -145,6 +145,59 @@ func (c *seriesMetadataCache) storeDiscoveryWithTTL(key string, evidence seriesD
 	c.storeRecord(key, seriesMetadataCacheEntry{discovery: evidence}, status, ttl, now)
 }
 
+// claimDiscovery atomically records a provisional incomplete marker when no
+// live record exists for key, reporting whether the caller won the claim.
+// Concurrent detail reads otherwise all pass the suppression check before the
+// first 404 lands and each pays the same doomed lookup. The claim expires
+// with the retry TTL; the winner overwrites it with the real outcome or
+// deletes it on a conclusive answer.
+func (c *seriesMetadataCache) claimDiscovery(key string, now time.Time) bool {
+	if c == nil || key == "" {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok && now.Before(entry.expiresAt) &&
+		(entry.status == seriesMetadataCacheDiscoveryComplete || entry.status == seriesMetadataCacheDiscoveryIncomplete) {
+		return false
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]seriesMetadataCacheEntry)
+	}
+	if previous, ok := c.entries[key]; ok {
+		c.bytes -= previous.bytes
+	}
+	c.sequence++
+	entry := seriesMetadataCacheEntry{
+		discovery: seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream, CompletedAt: now},
+		status:    seriesMetadataCacheDiscoveryIncomplete,
+		expiresAt: now.Add(seriesDiscoveryEvidenceRetryTTL),
+		sequence:  c.sequence,
+	}
+	entry.bytes = estimateSeriesMetadataBytes(key, entry)
+	c.entries[key] = entry
+	c.bytes += entry.bytes
+	c.evictLocked(now)
+	return true
+}
+
+// deleteDiscovery drops one discovery record, releasing a provisional claim
+// whose lookup answered conclusively.
+func (c *seriesMetadataCache) deleteDiscovery(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		delete(c.entries, key)
+		c.bytes -= entry.bytes
+		if c.bytes < 0 {
+			c.bytes = 0
+		}
+	}
+}
+
 func (c *seriesMetadataCache) storeRecord(key string, entry seriesMetadataCacheEntry, status seriesMetadataCacheStatus, ttl time.Duration, now time.Time) {
 	if c == nil || key == "" || status == 0 {
 		return

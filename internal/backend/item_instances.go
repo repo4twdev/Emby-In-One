@@ -52,12 +52,16 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 			if skip[client.ID] {
 				continue
 			}
-			if _, suppressed := a.seriesMetadata.lookupDiscovery(itemCopyPeerNotFoundKey(a, client), now); suppressed {
+			// Claim the peer before searching so concurrent detail reads do
+			// not all pay the same first 404; the claim is overwritten with
+			// the 5-minute suppression on 404 and released otherwise.
+			if !a.seriesMetadata.claimDiscovery(itemCopyPeerNotFoundKey(a, client), now) {
 				skip[client.ID] = true
 				incomplete = true
 				continue
 			}
 			if evidence, found := a.seriesMetadata.lookupDiscovery(itemCopyDiscoveryKey(a, kind, terms, primary.ServerID, client), now); found && evidence.Complete {
+				a.seriesMetadata.deleteDiscovery(itemCopyPeerNotFoundKey(a, client))
 				skip[client.ID] = true
 				if evidence.HasCopy && evidence.CopyOriginalID != "" {
 					matches[i] = append(matches[i], evidence.CopyOriginalID)
@@ -80,6 +84,7 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 					seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream, CompletedAt: now},
 					seriesDiscoveryEvidenceNegativeTTL, now)
 			case outcomes[i].conclusive:
+				a.seriesMetadata.deleteDiscovery(itemCopyPeerNotFoundKey(a, client))
 				evidence := seriesDiscoveryEvidence{Complete: true, Reason: seriesDiscoveryReasonOK, CompletedAt: now}
 				if len(matches[i]) > preSearch[i] {
 					evidence.HasCopy = true

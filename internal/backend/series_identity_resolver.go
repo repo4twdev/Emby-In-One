@@ -741,6 +741,10 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 			r.storeIncompleteDiscoveryEvidence(digest, pending[i:], seriesResolutionReasonBudget)
 			return false
 		}
+		if !r.app.seriesMetadata.claimDiscovery(r.discoveryPeerNotFoundKey(peer), r.now) {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
+			continue
+		}
 		(*attempts)++
 		payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
 		if err != nil {
@@ -748,10 +752,12 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 			if resp, ok := asUpstreamResponseError(err); ok && resp.StatusCode == http.StatusNotFound {
 				r.storeNotFoundDiscoveryEvidence(digest, peer)
 			} else {
+				r.app.seriesMetadata.deleteDiscovery(r.discoveryPeerNotFoundKey(peer))
 				r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
 			}
 			continue
 		}
+		r.app.seriesMetadata.deleteDiscovery(r.discoveryPeerNotFoundKey(peer))
 		copyID, conclusive := r.registerDiscoveredCopies(target, peer, payload, facts)
 		if !conclusive {
 			r.noteDiscoveryIncomplete(seriesResolutionReasonTruncated)
