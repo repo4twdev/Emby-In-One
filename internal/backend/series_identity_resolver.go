@@ -696,6 +696,10 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 	}
 	var pending []*UpstreamClient
 	for _, peer := range peers {
+		if r.discoveryPeerSuppressed(peer) {
+			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
+			continue
+		}
 		evidence, found := r.discoveryEvidence(digest, peer)
 		if found && !evidence.Complete {
 			r.noteDiscoveryIncomplete(evidence.Reason)
@@ -741,7 +745,11 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 		payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
 		if err != nil {
 			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
-			r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
+			if resp, ok := asUpstreamResponseError(err); ok && resp.StatusCode == http.StatusNotFound {
+				r.storeNotFoundDiscoveryEvidence(digest, peer)
+			} else {
+				r.storeIncompleteDiscoveryEvidence(digest, []*UpstreamClient{peer}, seriesResolutionReasonUpstream)
+			}
 			continue
 		}
 		copyID, conclusive := r.registerDiscoveredCopies(target, peer, payload, facts)

@@ -43,7 +43,51 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 	incomplete := false
 	if len(terms) > 0 {
 		query := url.Values{"AnyProviderIdEquals": {strings.Join(terms, ",")}, "IncludeItemTypes": {kind}, "Recursive": {"true"}, "Fields": {"ProviderIds"}, "Limit": {"100"}}
-		incomplete = a.searchItemCopies(r, clients, skip, matches, query, providers)
+		// A conclusive earlier search for the same provider terms on the same
+		// peer view is reused instead of repeating the lookup on every detail
+		// read; a peer that answered the query with 404 is suppressed as a
+		// whole for the negative-evidence lifetime.
+		now := time.Now()
+		for i, client := range clients {
+			if skip[client.ID] {
+				continue
+			}
+			if _, suppressed := a.seriesMetadata.lookupDiscovery(itemCopyPeerNotFoundKey(a, client), now); suppressed {
+				skip[client.ID] = true
+				incomplete = true
+				continue
+			}
+			if evidence, found := a.seriesMetadata.lookupDiscovery(itemCopyDiscoveryKey(a, kind, terms, primary.ServerID, client), now); found && evidence.Complete {
+				skip[client.ID] = true
+				if evidence.HasCopy && evidence.CopyOriginalID != "" {
+					matches[i] = append(matches[i], evidence.CopyOriginalID)
+				}
+			}
+		}
+		preSearch := make([]int, len(clients))
+		for i := range clients {
+			preSearch[i] = len(matches[i])
+		}
+		var outcomes []itemCopySearchOutcome
+		incomplete = a.searchItemCopies(r, clients, skip, matches, query, providers, &outcomes) || incomplete
+		for i, client := range clients {
+			if i >= len(outcomes) {
+				break
+			}
+			switch {
+			case outcomes[i].notFound:
+				a.seriesMetadata.storeDiscoveryWithTTL(itemCopyPeerNotFoundKey(a, client),
+					seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream, CompletedAt: now},
+					seriesDiscoveryEvidenceNegativeTTL, now)
+			case outcomes[i].conclusive:
+				evidence := seriesDiscoveryEvidence{Complete: true, Reason: seriesDiscoveryReasonOK, CompletedAt: now}
+				if len(matches[i]) > preSearch[i] {
+					evidence.HasCopy = true
+					evidence.CopyOriginalID = matches[i][preSearch[i]]
+				}
+				a.seriesMetadata.storeDiscovery(itemCopyDiscoveryKey(a, kind, terms, primary.ServerID, client), evidence, now)
+			}
+		}
 	}
 
 	// Commit in allowedClients order, regardless of cache hits or HTTP order,
@@ -121,7 +165,25 @@ func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[str
 	}
 }
 
-func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip map[string]bool, matches [][]string, query url.Values, providers map[string]any) bool {
+// itemCopySearchOutcome is the per-peer conclusion of one provider-id copy
+// search: conclusive searches may be cached, a 404 suppresses the peer.
+type itemCopySearchOutcome struct {
+	conclusive bool
+	notFound   bool
+}
+
+func itemCopyDiscoveryKey(a *App, kind string, terms []string, primaryServerID string, peer *UpstreamClient) string {
+	return "item-copy-discovery\x00" + episodeInventoryDigest([]string{kind, strings.Join(terms, ","), primaryServerID, peer.ID, seriesIdentityViewDigest(a, peer)})
+}
+
+// itemCopyPeerNotFoundKey matches the series resolver's peer suppression key,
+// so a peer that 404s one provider-id query shape is not retried by the other.
+func itemCopyPeerNotFoundKey(a *App, peer *UpstreamClient) string {
+	return "discovery-peer-not-found\x00" + peer.ID + "\x00" + seriesIdentityViewDigest(a, peer)
+}
+
+func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip map[string]bool, matches [][]string, query url.Values, providers map[string]any, outcomes *[]itemCopySearchOutcome) bool {
+	*outcomes = make([]itemCopySearchOutcome, len(clients))
 	timeouts := a.ConfigStore.Snapshot().Timeouts
 	global := time.Duration(timeouts.Global) * time.Millisecond
 	if global <= 0 {
@@ -164,10 +226,17 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 				stop()
 				if err != nil {
 					incomplete.Store(true)
+					if resp, ok := asUpstreamResponseError(err); ok && resp.StatusCode == http.StatusNotFound {
+						(*outcomes)[i].notFound = true
+					}
 					continue
 				}
+				// A full page may hide further copies, so only a short page is
+				// a conclusive answer worth caching.
+				(*outcomes)[i].conclusive = len(asItems(payload)) < 100
 				if block, ok := payload.(map[string]any); ok && payloadMarksIncomplete(block) {
 					incomplete.Store(true)
+					(*outcomes)[i].conclusive = false
 				}
 				for _, candidate := range asItems(payload) {
 					if candidate["Type"] != kind || !matchingProvider(providers, candidate) {

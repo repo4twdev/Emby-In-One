@@ -120,14 +120,27 @@ func (c *seriesMetadataCache) store(key string, facts dedupFacts, status seriesM
 // gets the short retry TTL so a failing peer is not hammered - it is never read
 // as a proof.
 func (c *seriesMetadataCache) storeDiscovery(key string, evidence seriesDiscoveryEvidence, now time.Time) {
+	c.storeDiscoveryWithTTL(key, evidence, 0, now)
+}
+
+// storeDiscoveryWithTTL is storeDiscovery with an explicit lifetime override.
+// A non-positive ttl keeps the status-derived default. Callers use it when a
+// failure mode is known to repeat verbatim (for example a peer that answers
+// the provider-id query itself with 404): the record stays incomplete, it is
+// only retried less often.
+func (c *seriesMetadataCache) storeDiscoveryWithTTL(key string, evidence seriesDiscoveryEvidence, ttl time.Duration, now time.Time) {
 	status := seriesMetadataCacheDiscoveryComplete
-	ttl := seriesDiscoveryEvidenceTTL
-	switch {
-	case !evidence.Complete:
+	if ttl <= 0 {
+		ttl = seriesDiscoveryEvidenceTTL
+		switch {
+		case !evidence.Complete:
+			status = seriesMetadataCacheDiscoveryIncomplete
+			ttl = seriesDiscoveryEvidenceRetryTTL
+		case !evidence.HasCopy:
+			ttl = seriesDiscoveryEvidenceNegativeTTL
+		}
+	} else if !evidence.Complete {
 		status = seriesMetadataCacheDiscoveryIncomplete
-		ttl = seriesDiscoveryEvidenceRetryTTL
-	case !evidence.HasCopy:
-		ttl = seriesDiscoveryEvidenceNegativeTTL
 	}
 	c.storeRecord(key, seriesMetadataCacheEntry{discovery: evidence}, status, ttl, now)
 }

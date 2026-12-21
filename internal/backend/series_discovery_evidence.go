@@ -255,6 +255,46 @@ func (r *seriesIdentityResolver) storeIncompleteDiscoveryEvidence(familyDigest s
 	}
 }
 
+// storeNotFoundDiscoveryEvidence records a peer that answered the provider-id
+// query itself with 404. Some modified deployments do this instead of
+// returning an empty page, so every family would otherwise repeat the same
+// doomed lookup after the short retry TTL and a page of episodes pays one
+// serial 404 per series. The conclusion stays incomplete (a 404 is not proof
+// of absence); it is only suppressed for the negative-evidence lifetime.
+func (r *seriesIdentityResolver) storeNotFoundDiscoveryEvidence(familyDigest string, peer *UpstreamClient) {
+	if r.app == nil || peer == nil {
+		return
+	}
+	if evidence, found := r.discoveryEvidence(familyDigest, peer); found && evidence.Complete && !evidence.HasCopy {
+		return
+	}
+	evidence := seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream}
+	evidence.Scope = seriesDiscoveryEvidenceScope(familyDigest, peer.ID, r.viewDigest(peer))
+	evidence.CompletedAt = r.now
+	r.app.seriesMetadata.storeDiscoveryWithTTL(seriesDiscoveryEvidenceKey(evidence.Scope), evidence, seriesDiscoveryEvidenceNegativeTTL, r.now)
+	// The 404 is a property of the peer's query handling, not of this family:
+	// suppress provider-id discovery against the peer as a whole for the same
+	// lifetime, so the next families do not each pay one serial 404 first.
+	peerEvidence := seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream, CompletedAt: r.now}
+	r.app.seriesMetadata.storeDiscoveryWithTTL(r.discoveryPeerNotFoundKey(peer), peerEvidence, seriesDiscoveryEvidenceNegativeTTL, r.now)
+}
+
+// discoveryPeerNotFoundKey scopes the peer-level 404 suppression to the peer
+// and its content view, so an account or identity switch re-probes at once.
+func (r *seriesIdentityResolver) discoveryPeerNotFoundKey(peer *UpstreamClient) string {
+	return "discovery-peer-not-found\x00" + peer.ID + "\x00" + r.viewDigest(peer)
+}
+
+// discoveryPeerSuppressed reports whether this peer recently answered a
+// provider-id discovery query with 404 and is inside its suppression window.
+func (r *seriesIdentityResolver) discoveryPeerSuppressed(peer *UpstreamClient) bool {
+	if r.app == nil || peer == nil {
+		return false
+	}
+	_, found := r.app.seriesMetadata.lookupDiscovery(r.discoveryPeerNotFoundKey(peer), r.now)
+	return found
+}
+
 // noteDiscoveryIncomplete carries a stored failure reason into this
 // resolution's completeness result, so an unconclusive search is never
 // reported as complete.
