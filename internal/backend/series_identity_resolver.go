@@ -386,34 +386,74 @@ func (r *seriesIdentityResolver) resolveParentFacts(referenced []seriesIdentityK
 // fetchParentFactsChunk reads one batch of parent Series DTOs. A returned row is
 // accepted only when its Id was requested and its Type is Series, because an
 // upstream may ignore Ids, answer a different type, or return extra rows.
+//
+// Modified deployments reject the bare /Items?Ids= batch shape itself (400,
+// observed 2026-12-22: every season/episode page then carried the incomplete
+// marker and retrying could never succeed, because the parent facts stayed
+// unknown behind the negative cache). The metadata lookup already knows this
+// failure mode, so mirror it here: retry the batch under the user route, then
+// fall back to individual detail reads for a small number of missing ids.
 func (r *seriesIdentityResolver) fetchParentFactsChunk(client *UpstreamClient, ids []string, facts map[seriesIdentityKey]dedupFacts) {
 	query := url.Values{}
 	query.Set("Ids", strings.Join(ids, ","))
 	query.Set("Fields", "ProviderIds,ProductionYear,Name,Type")
 	query.Set("EnableTotalRecordCount", "false")
+	if uid := strings.TrimSpace(client.clientUserID()); uid != "" {
+		query.Set("UserId", uid)
+	}
 	payload, err := client.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Items", query, nil)
-	if err != nil {
-		// Tolerated for this chunk: the facts stay unknown, so this is never
-		// counted as a successful lookup.
-		r.upstreamFailed = true
-		r.storeNegativeParentFacts(client, ids)
-		return
+	if err != nil && canFallbackMetadataBatch(r.ctx, err) {
+		if userPayload, userErr, tried := r.fetchParentFactsUserBatch(client, query); tried {
+			payload, err = userPayload, userErr
+		}
 	}
 	requested := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		requested[id] = true
 	}
 	accepted := make(map[string]dedupFacts, len(ids))
-	for _, item := range asItems(payload) {
-		id, _ := item["Id"].(string)
-		id = strings.TrimSpace(id)
-		if !requested[id] {
-			continue
+	if err == nil {
+		for _, item := range asItems(payload) {
+			id, _ := item["Id"].(string)
+			id = strings.TrimSpace(id)
+			if !requested[id] {
+				continue
+			}
+			if typ, _ := item["Type"].(string); typ != "Series" {
+				continue
+			}
+			accepted[id] = dedupFactsOf(item)
 		}
-		if typ, _ := item["Type"].(string); typ != "Series" {
-			continue
+	}
+	// A batch that answered without a requested row (or rejected the batch
+	// shape outright) does not prove the series is gone: the episode list of
+	// that same series may have just been read successfully. Confirm a small
+	// number of missing ids through the detail route, which these deployments
+	// do answer. The cap keeps a page-sized chunk from turning into a serial
+	// detail scan; larger chunks rely on the user-route batch above.
+	missing := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := accepted[id]; !ok {
+			missing = append(missing, id)
 		}
-		accepted[id] = dedupFactsOf(item)
+	}
+	if len(missing) > 0 && len(missing) <= 8 && (err == nil || canContinueMetadataDetails(r.ctx, err)) {
+		for _, id := range missing {
+			if values, ok := r.fetchParentFactDetail(client, id); ok {
+				accepted[id] = values
+			}
+		}
+	}
+	if len(accepted) < len(ids) && r.app.Logger != nil && r.app.noticeThrottle.allow("parent-facts:"+client.ID) {
+		status := 0
+		errText := "none"
+		if err != nil {
+			errText = redactURLInError(err)
+			if resp, ok := asUpstreamResponseError(err); ok {
+				status = resp.StatusCode
+			}
+		}
+		r.app.Logger.Warnf("parent_facts server=%s ids=%d accepted=%d status=%d error=%s", client.ID, len(ids), len(accepted), status, errText)
 	}
 	for _, id := range ids {
 		if values, ok := accepted[id]; ok {
@@ -422,9 +462,61 @@ func (r *seriesIdentityResolver) fetchParentFactsChunk(client *UpstreamClient, i
 			r.app.seriesMetadata.store(seriesMetadataCacheKey(key, r.viewDigest(client)), values, seriesMetadataCachePositive, r.now)
 			continue
 		}
+		// Tolerated for this id: the facts stay unknown, so this is never
+		// counted as a successful lookup.
 		r.upstreamFailed = true
 		r.storeNegativeParentFacts(client, []string{id})
 	}
+}
+
+// fetchParentFactsUserBatch retries a rejected Ids batch under the user route.
+// It reports tried=false when there is no upstream user to route under or the
+// request budget is exhausted, so the caller keeps the original failure.
+func (r *seriesIdentityResolver) fetchParentFactsUserBatch(client *UpstreamClient, query url.Values) (any, error, bool) {
+	uid := strings.TrimSpace(client.clientUserID())
+	if uid == "" {
+		return nil, nil, false
+	}
+	if !r.budget.tryAcquire() {
+		r.budgetExhausted = true
+		return nil, nil, false
+	}
+	payload, err := client.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+url.PathEscape(uid)+"/Items", query, nil)
+	return payload, err, true
+}
+
+// fetchParentFactDetail reads one parent series through the detail route. The
+// id is already known to name a series (an episode's SeriesId or a /Shows
+// route), so a DTO that omits Type is still accepted; a DTO that names a
+// different type, or a different id, is not.
+func (r *seriesIdentityResolver) fetchParentFactDetail(client *UpstreamClient, id string) (dedupFacts, bool) {
+	uid := strings.TrimSpace(client.clientUserID())
+	if uid == "" || !r.budget.tryAcquire() {
+		if uid != "" {
+			r.budgetExhausted = true
+		}
+		return dedupFacts{}, false
+	}
+	query := url.Values{"Fields": {"ProviderIds,ProductionYear,Name,Type"}}
+	payload, err := client.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+url.PathEscape(uid)+"/Items/"+url.PathEscape(id), query, nil)
+	if err != nil {
+		return dedupFacts{}, false
+	}
+	item, ok := payload.(map[string]any)
+	if !ok {
+		return dedupFacts{}, false
+	}
+	if itemID, _ := item["Id"].(string); strings.TrimSpace(itemID) != id {
+		return dedupFacts{}, false
+	}
+	if typ, _ := item["Type"].(string); typ != "" && typ != "Series" {
+		return dedupFacts{}, false
+	}
+	values := dedupFactsOf(item)
+	if values.typ == "" {
+		values.typ = "Series"
+	}
+	return values, true
 }
 
 func (r *seriesIdentityResolver) storeNegativeParentFacts(client *UpstreamClient, ids []string) {
