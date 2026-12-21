@@ -352,5 +352,21 @@ func (a *App) prefetchSeriesDiscovery(ctx context.Context, reqCtx *RequestContex
 	if strings.TrimSpace(seriesVirtualID) == "" {
 		return
 	}
-	a.ensureSeriesRouteIdentity(ctx, reqCtx, seriesVirtualID, requestCatalogBudget(reqCtx))
+	// The search runs in the background, never on the listing path. It cannot
+	// make the current count exact (the caller already answers unknown), yet
+	// synchronously it cost one upstream parent-facts query per series on the
+	// page — fifty serial round trips inside the privacy overlay of a single
+	// listing. A claim dedupes concurrent prefetches of the same family; the
+	// evidence and parent facts it stores serve later requests exactly as
+	// before.
+	claimKey := "discovery-prefetch\x00" + seriesVirtualID
+	if !a.seriesMetadata.claimDiscovery(claimKey, time.Now()) {
+		return
+	}
+	go func() {
+		defer a.seriesMetadata.deleteDiscovery(claimKey)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		a.ensureSeriesRouteIdentity(bgCtx, reqCtx, seriesVirtualID, requestCatalogBudget(reqCtx))
+	}()
 }
