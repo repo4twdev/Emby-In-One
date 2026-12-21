@@ -604,6 +604,40 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		} else {
 			transport = conditional
 		}
+		// Poster cache: a hit (or a concurrent fetch of the same poster)
+		// answers without an upstream round trip. Only plain GETs without
+		// client validators participate; conditional requests keep their
+		// exact upstream semantics.
+		var flight *imageFlight
+		var cacheKey string
+		if method == http.MethodGet && conditional == nil {
+			cacheKey = candidate.serverID + "\x00" + imagePath + "\x00" + imageQuery.Encode()
+			var cached *imageCacheEntry
+			var leader bool
+			flight, leader, cached = sharedImageCache.claim(cacheKey)
+			if cached != nil {
+				serveCachedImage(w, cached, imageCacheControl(authenticated, tag, hasTagOwner, candidate == tagOwner), candidate == tagOwner)
+				return
+			}
+			if !leader {
+				select {
+				case <-flight.done:
+				case <-r.Context().Done():
+					return
+				}
+				if flight.entry != nil {
+					serveCachedImage(w, flight.entry, imageCacheControl(authenticated, tag, hasTagOwner, candidate == tagOwner), candidate == tagOwner)
+					return
+				}
+				flight = nil
+			}
+		}
+		completeFlight := func(entry *imageCacheEntry) {
+			if flight != nil {
+				sharedImageCache.complete(cacheKey, flight, entry)
+				flight = nil
+			}
+		}
 		var err error
 		// The image handler follows redirects itself, so it pins one identity for
 		// the first hop and every follow: a candidate fallback or a concurrent
@@ -615,9 +649,11 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			resp, recoverableStatus = nil, http.StatusBadGateway
+			completeFlight(nil)
 			continue
 		}
 		if isRedirectStatus(resp.StatusCode) && !client.Config.FollowRedirects {
+			completeFlight(nil)
 			resp.Body.Close()
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusBadGateway)
@@ -638,6 +674,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			}
 			followed, ferr := client.fetchRedirectTargetMethod(r.Context(), reqCtx, method, abs.String(), snapshot, transport)
 			if ferr != nil {
+				completeFlight(nil)
 				resp.Body.Close()
 				if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 					return
@@ -650,6 +687,7 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 			resp = followed
 		}
 		if isRedirectStatus(resp.StatusCode) {
+			completeFlight(nil)
 			resp.Body.Close()
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusBadGateway)
@@ -658,15 +696,52 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode == http.StatusNotFound {
 			resp.Body.Close()
 			resp = nil
+			completeFlight(nil)
 			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			recoverableStatus = resp.StatusCode
 			resp.Body.Close()
 			resp = nil
+			completeFlight(nil)
 			continue
 		}
 		served = candidate
+		if flight != nil && resp.StatusCode == http.StatusOK {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, imageCacheMaxEntry+1))
+			if rerr == nil && len(body) > imageCacheMaxEntry {
+				// Too large to cache: serve the buffered prefix plus the
+				// remaining stream instead of failing the request.
+				completeFlight(nil)
+				if ct := resp.Header.Get("Content-Type"); ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.Header().Set("Cache-Control", imageCacheControl(authenticated, tag, hasTagOwner, candidate == tagOwner))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+				_, _ = io.Copy(w, resp.Body)
+				resp.Body.Close()
+				return
+			}
+			resp.Body.Close()
+			if rerr == nil && len(body) <= imageCacheMaxEntry {
+				entry := &imageCacheEntry{
+					key:         cacheKey,
+					body:        body,
+					contentType: resp.Header.Get("Content-Type"),
+					etag:        resp.Header.Get("ETag"),
+					lastMod:     resp.Header.Get("Last-Modified"),
+				}
+				completeFlight(entry)
+				serveCachedImage(w, entry, imageCacheControl(authenticated, tag, hasTagOwner, candidate == tagOwner), candidate == tagOwner)
+				return
+			}
+			completeFlight(nil)
+			resp = nil
+			recoverableStatus = http.StatusBadGateway
+			continue
+		}
+		completeFlight(nil)
 		break
 	}
 	if resp == nil {
@@ -691,6 +766,11 @@ func (a *App) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case resp.StatusCode >= 400:
 		w.Header().Set("Cache-Control", "no-store")
+	case authenticated && tag != "" && fromTagOwner:
+		// The tag versions the representation, so the browser may keep it:
+		// no-store forced a full upstream fetch for every poster on every
+		// scroll. Private keeps it out of shared caches.
+		w.Header().Set("Cache-Control", "private, max-age=604800, immutable")
 	case authenticated:
 		w.Header().Set("Cache-Control", "private, no-store")
 	case fallbackRepresentation:
@@ -766,4 +846,21 @@ func toAnySlice(items []map[string]any) []any {
 		out[i] = item
 	}
 	return out
+}
+
+// imageCacheControl mirrors the streamed response's cache policy for a
+// poster served from the in-memory cache.
+func imageCacheControl(authenticated bool, tag string, hasTagOwner, fromTagOwner bool) string {
+	switch {
+	case authenticated && tag != "" && fromTagOwner:
+		return "private, max-age=604800, immutable"
+	case authenticated:
+		return "private, no-store"
+	case hasTagOwner && !fromTagOwner:
+		return "no-store"
+	case tag != "" && !hasTagOwner:
+		return "public, max-age=60"
+	default:
+		return "public, max-age=0, must-revalidate"
+	}
 }
