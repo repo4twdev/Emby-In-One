@@ -9,6 +9,7 @@ package backend
 
 import (
 	"context"
+	"net/http"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +25,17 @@ const (
 	// seriesDiscoveryReasonOK is the reason of a conclusive, complete search.
 	seriesDiscoveryReasonOK = "ok"
 )
+
+
+// providerIDQueryRejected reports whether an upstream status means the peer
+// rejects the AnyProviderIdEquals query shape itself. Modified deployments
+// answer it with 404 or 400 instead of an empty page (observed: the same
+// peer returns both, depending on the query terms). Only the two provider-id
+// discovery call sites consult this, so unrelated 400s (bad parameters,
+// auth) elsewhere are never suppressed by it.
+func providerIDQueryRejected(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusBadRequest
+}
 
 // seriesDiscoveryEvidence is the stored outcome of one candidate-server search
 // for one series family scope.
@@ -256,10 +268,11 @@ func (r *seriesIdentityResolver) storeIncompleteDiscoveryEvidence(familyDigest s
 }
 
 // storeNotFoundDiscoveryEvidence records a peer that answered the provider-id
-// query itself with 404. Some modified deployments do this instead of
+// query itself with 400/404. Some modified deployments do this instead of
 // returning an empty page, so every family would otherwise repeat the same
 // doomed lookup after the short retry TTL and a page of episodes pays one
-// serial 404 per series. The conclusion stays incomplete (a 404 is not proof
+// serial rejection per series. The conclusion stays incomplete (a rejection
+// is not proof
 // of absence); it is only suppressed for the negative-evidence lifetime.
 func (r *seriesIdentityResolver) storeNotFoundDiscoveryEvidence(familyDigest string, peer *UpstreamClient) {
 	if r.app == nil || peer == nil {
@@ -272,21 +285,21 @@ func (r *seriesIdentityResolver) storeNotFoundDiscoveryEvidence(familyDigest str
 	evidence.Scope = seriesDiscoveryEvidenceScope(familyDigest, peer.ID, r.viewDigest(peer))
 	evidence.CompletedAt = r.now
 	r.app.seriesMetadata.storeDiscoveryWithTTL(seriesDiscoveryEvidenceKey(evidence.Scope), evidence, seriesDiscoveryEvidenceNegativeTTL, r.now)
-	// The 404 is a property of the peer's query handling, not of this family:
-	// suppress provider-id discovery against the peer as a whole for the same
-	// lifetime, so the next families do not each pay one serial 404 first.
+	// The rejection is a property of the peer's query handling, not of this
+	// family: suppress provider-id discovery against the peer as a whole for
+	// the same lifetime, so the next families do not each pay one first.
 	peerEvidence := seriesDiscoveryEvidence{Reason: seriesResolutionReasonUpstream, CompletedAt: r.now}
 	r.app.seriesMetadata.storeDiscoveryWithTTL(r.discoveryPeerNotFoundKey(peer), peerEvidence, seriesDiscoveryEvidenceNegativeTTL, r.now)
 }
 
-// discoveryPeerNotFoundKey scopes the peer-level 404 suppression to the peer
+// discoveryPeerNotFoundKey scopes the peer-level rejection suppression to the peer
 // and its content view, so an account or identity switch re-probes at once.
 func (r *seriesIdentityResolver) discoveryPeerNotFoundKey(peer *UpstreamClient) string {
 	return "discovery-peer-not-found\x00" + peer.ID + "\x00" + r.viewDigest(peer)
 }
 
-// discoveryPeerSuppressed reports whether this peer recently answered a
-// provider-id discovery query with 404 and is inside its suppression window.
+// discoveryPeerSuppressed reports whether this peer recently rejected a
+// provider-id discovery query and is inside its suppression window.
 func (r *seriesIdentityResolver) discoveryPeerSuppressed(peer *UpstreamClient) bool {
 	if r.app == nil || peer == nil {
 		return false

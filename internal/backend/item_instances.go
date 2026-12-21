@@ -45,7 +45,7 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 		query := url.Values{"AnyProviderIdEquals": {strings.Join(terms, ",")}, "IncludeItemTypes": {kind}, "Recursive": {"true"}, "Fields": {"ProviderIds"}, "Limit": {"100"}}
 		// A conclusive earlier search for the same provider terms on the same
 		// peer view is reused instead of repeating the lookup on every detail
-		// read; a peer that answered the query with 404 is suppressed as a
+		// read; a peer that answered the query with 400/404 is suppressed as a
 		// whole for the negative-evidence lifetime.
 		now := time.Now()
 		for i, client := range clients {
@@ -53,8 +53,8 @@ func (a *App) discoverItemCopies(r *http.Request, primary *routeResolution, item
 				continue
 			}
 			// Claim the peer before searching so concurrent detail reads do
-			// not all pay the same first 404; the claim is overwritten with
-			// the 5-minute suppression on 404 and released otherwise.
+			// not all pay the same first rejection; the claim is overwritten
+			// with the 5-minute suppression on 400/404, released otherwise.
 			if !a.seriesMetadata.claimDiscovery(itemCopyPeerNotFoundKey(a, client), now) {
 				skip[client.ID] = true
 				incomplete = true
@@ -171,7 +171,7 @@ func (a *App) findInventoryCopies(r *http.Request, serverID string, item map[str
 }
 
 // itemCopySearchOutcome is the per-peer conclusion of one provider-id copy
-// search: conclusive searches may be cached, a 404 suppresses the peer.
+// search: conclusive searches may be cached, a 400/404 suppresses the peer.
 type itemCopySearchOutcome struct {
 	conclusive bool
 	notFound   bool
@@ -182,7 +182,7 @@ func itemCopyDiscoveryKey(a *App, kind string, terms []string, primaryServerID s
 }
 
 // itemCopyPeerNotFoundKey matches the series resolver's peer suppression key,
-// so a peer that 404s one provider-id query shape is not retried by the other.
+// so a peer that rejects one provider-id query shape is not retried by the other.
 func itemCopyPeerNotFoundKey(a *App, peer *UpstreamClient) string {
 	return "discovery-peer-not-found\x00" + peer.ID + "\x00" + seriesIdentityViewDigest(a, peer)
 }
@@ -231,7 +231,7 @@ func (a *App) searchItemCopies(r *http.Request, clients []*UpstreamClient, skip 
 				stop()
 				if err != nil {
 					incomplete.Store(true)
-					if resp, ok := asUpstreamResponseError(err); ok && resp.StatusCode == http.StatusNotFound {
+					if resp, ok := asUpstreamResponseError(err); ok && providerIDQueryRejected(resp.StatusCode) {
 						(*outcomes)[i].notFound = true
 					}
 					continue

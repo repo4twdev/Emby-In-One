@@ -749,7 +749,7 @@ func (r *seriesIdentityResolver) discoverSeriesFamily(target *seriesIdentityMemb
 		payload, err := peer.RequestJSON(r.ctx, r.reqCtx, r.app.Identity, http.MethodGet, "/Users/"+peer.clientUserID()+"/Items", query, nil)
 		if err != nil {
 			r.noteDiscoveryIncomplete(seriesResolutionReasonUpstream)
-			if resp, ok := asUpstreamResponseError(err); ok && resp.StatusCode == http.StatusNotFound {
+			if resp, ok := asUpstreamResponseError(err); ok && providerIDQueryRejected(resp.StatusCode) {
 				r.storeNotFoundDiscoveryEvidence(digest, peer)
 			} else {
 				r.app.seriesMetadata.deleteDiscovery(r.discoveryPeerNotFoundKey(peer))
