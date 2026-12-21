@@ -117,7 +117,7 @@ collect:
 			if parentCtx.Err() == nil {
 				report.GraceExpired = true
 				if a.Logger != nil {
-					a.Logger.Debugf("Aggregation grace period expired: %d/%d servers responded", received, len(tasks))
+					a.Logger.Infof("aggregation grace expired grace_ms=%d responded=%d/%d", cfg.gracePeriod.Milliseconds(), received, len(tasks))
 				}
 			}
 			break collect

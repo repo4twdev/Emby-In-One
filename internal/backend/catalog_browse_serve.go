@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 // catalogBrowseBuild collects one listing from the upstreams and returns the
@@ -73,16 +74,28 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	start, limit := listing.Start, listing.Limit
+	// Segmented listing timing: which path answered (frozen round, implicit
+	// continuation, merged follower, fresh build) and how long the build
+	// itself took, so a slow page can be attributed without guessing.
+	listingStart := time.Now()
+	logListing := func(mode string, buildMs int64, total int) {
+		if a.Logger != nil {
+			a.Logger.Infof("listing path=%s start=%d limit=%d mode=%s build_ms=%d total_ms=%d members=%d",
+				listing.Path, start, limit, mode, buildMs, time.Since(listingStart).Milliseconds(), total)
+		}
+	}
 
 	// A client that presents a round must be answered from that round or not at
 	// all: falling back to a fresh page would move members under the reader.
 	if listing.RoundID != "" {
 		view, status := a.catalogBrowse.Lookup(listing.RoundID, request, start, limit)
 		if status != catalogBrowseOK {
+			logListing("round-"+catalogBrowseErrorKind(status), 0, 0)
 			writeCatalogBrowseError(w, status)
 			return true
 		}
 		a.writeCatalogBrowseView(w, r, view)
+		logListing("round", 0, view.Total)
 		return true
 	}
 
@@ -90,9 +103,11 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	if start > 0 {
 		view, status := a.catalogBrowse.LookupImplicit(request, start, limit)
 		if status != catalogBrowseOK {
+			logListing("implicit-"+catalogBrowseErrorKind(status), 0, 0)
 			writeCatalogBrowseError(w, status)
 		} else {
 			a.writeCatalogBrowseView(w, r, view)
+			logListing("implicit", 0, view.Total)
 		}
 		return true
 	}
@@ -109,21 +124,25 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	buildKey := catalogBrowseBuildKey(request)
 	flight, complete, leader, refused := a.catalogBrowse.beginBuild(r.Context(), buildKey)
 	if refused {
+		logListing("build-slot-refused", 0, 0)
 		a.writeCatalogBrowseBusy(w, "slot-refused")
 		return true
 	}
 	if !leader {
 		roundID, built := a.catalogBrowse.awaitBuild(r.Context(), flight)
 		if !built {
+			logListing("build-follower-failed", 0, 0)
 			a.writeCatalogBrowseBusy(w, "follower-failed")
 			return true
 		}
 		view, status := a.catalogBrowse.Lookup(roundID, request, start, limit)
 		if status != catalogBrowseOK {
+			logListing("build-follower-"+catalogBrowseErrorKind(status), 0, 0)
 			writeCatalogBrowseError(w, status)
 			return true
 		}
 		a.writeCatalogBrowseView(w, r, view)
+		logListing("build-follower", 0, view.Total)
 		return true
 	}
 	defer complete("")
@@ -133,6 +152,8 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	stripPersonal := a.responsePrivacyMode(r) != privacyPassThrough
 	var snapshot *catalogBrowseSnapshot
 	var err error
+	buildStart := time.Now()
+	var buildMs int64
 	for attempt := 0; attempt < 2; attempt++ {
 		if requestAbandoned(r.Context()) {
 			return true
@@ -144,7 +165,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			request.BuildParentsCurrent = func() bool { return a.browseAliasFamilyDigest(listing.RelatedIDs) == parents }
 		}
 		items, incomplete, ok := listing.Build()
+		buildMs = time.Since(buildStart).Milliseconds()
 		if !ok || requestAbandoned(r.Context()) {
+			logListing("build-failed", buildMs, 0)
 			return true
 		}
 		snapshot, err = a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
@@ -175,10 +198,12 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	complete(snapshot.id)
 	view, status := a.catalogBrowse.Lookup(snapshot.id, request, start, limit)
 	if status != catalogBrowseOK {
+		logListing("build-"+catalogBrowseErrorKind(status), buildMs, 0)
 		writeCatalogBrowseError(w, status)
 		return true
 	}
 	a.writeCatalogBrowseView(w, r, view)
+	logListing("build", buildMs, view.Total)
 	return true
 }
 

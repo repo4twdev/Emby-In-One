@@ -594,6 +594,7 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 	}
 	frozen, recorded := snap.members, snap.alias
 	related, partial := snap.aliasRelated, snap.aliasPartial
+	recordedGen, hasRecordedGen := snap.aliasGen, snap.hasAliasGen
 	s.mu.Unlock()
 
 	var gen uint64
@@ -601,7 +602,33 @@ func (s *catalogBrowseStore) resolveWindow(req catalogBrowseRequest, start, limi
 	if hasGen {
 		gen = req.AliasGeneration()
 	}
-	digest := req.Alias(append(browseMemberIDs(frozen), related...))
+	digestIDs := append(browseMemberIDs(frozen), related...)
+	// The generation moves on every alias-family change anywhere in the
+	// store, and browsing itself keeps registering families (background
+	// drains, image sources, the next library's merge). Recomputing the
+	// full member digest on every page just because an unrelated family
+	// moved makes each continuation page pay an O(members) hash under the
+	// ID-store read lock. The per-family change log answers exactly
+	// whether any family this round depends on moved; only then is the
+	// digest recomputed.
+	if hasGen && hasRecordedGen && !partial && req.AliasChangedSince != nil &&
+		!req.AliasChangedSince(recordedGen, digestIDs) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.entries[snap.id] != snap {
+			return catalogBrowseView{}, nil, catalogBrowseExpired
+		}
+		if !s.nowTime().Before(snap.expiresAt) {
+			s.dropLocked(snap.id)
+			return catalogBrowseView{}, nil, catalogBrowseExpired
+		}
+		if gen > snap.aliasGen {
+			snap.aliasGen = gen
+		}
+		view, members := s.pageOfLocked(snap, start, limit)
+		return view, members, catalogBrowseOK
+	}
+	digest := req.Alias(digestIDs)
 	if partial && hasGen {
 		// The recorded digest does not cover every related family this round
 		// depends on (the related list hit its per-round cap). A moved generation
