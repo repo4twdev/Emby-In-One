@@ -205,6 +205,11 @@ func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, erro
 // deleted.
 func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl time.Duration) (int, error) {
 	cutoff := time.Now().Add(-ttl).Unix()
+	// persistMu first, same contract as RemoveByServerID: a batch commit
+	// writing serialized rows without mu held must not resurrect a session
+	// row this collection deletes. Lock order: persistMu -> mu -> db.mu.
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

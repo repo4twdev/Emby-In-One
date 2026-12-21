@@ -47,7 +47,15 @@ type imageSourceEntry struct {
 const activeStreamTTL = 4 * time.Hour
 
 type IDStore struct {
-	mu         sync.RWMutex
+	mu sync.RWMutex
+	// persistMu serializes the durable writers that must not interleave with
+	// a batch commit whose rows were serialized from live entries:
+	// commitBatch itself, RemoveByServerID and the session GC. Holding it
+	// (instead of mu) across the SQLite transaction lets alias readers and
+	// resolvers keep using mu while a slow commit/checkpoint runs; measured
+	// 2026-12-21, listing pages waited 7-11s behind that lock while their
+	// own build took 200-700ms. Lock order: persistMu -> mu -> db.mu.
+	persistMu  sync.Mutex
 	db         *sqliteDB
 	persistent bool
 	logger     *Logger
@@ -437,12 +445,17 @@ func (b *idWriteBatch) commit() error {
 // identity that was removed entirely while the batch was open is skipped, so a
 // commit never resurrects a mapping this process has already forgotten.
 //
-// Serializing and writing under the store lock is what keeps two committers and a
-// concurrent RemoveByServerID from interleaving: whoever writes last sees the live
-// entry, and INSERT OR IGNORE keeps the overlapping writes idempotent.
+// Serializing under the store lock and writing under persistMu is what keeps
+// two committers and a concurrent RemoveByServerID from interleaving: whoever
+// writes last sees the live entry, and INSERT OR IGNORE keeps the overlapping
+// writes idempotent. The SQLite transaction itself runs without mu held, so a
+// slow commit (WAL checkpoint, fsync) no longer stalls every alias reader and
+// resolver behind it; persistMu still excludes the writers that could
+// resurrect a removed mapping (RemoveByServerID, session GC).
 func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRow, images map[string]imageSourceRow) error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	touched := make([]string, 0, len(pending))
 	seen := make(map[string]bool, len(pending))
@@ -499,16 +512,25 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 	}
 	if len(primaryRows)+len(additionalRows)+len(liveRelations)+len(images) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
 	if s.db == nil {
 		// Memory-only store: there is nothing to write, so stop asking the next
 		// resolve to retry. Ownership edges are memory-only in this mode anyway.
 		for _, row := range primaryRows {
-			s.virtualToOriginal[row.virtualID].persisted = true
+			if entry := s.virtualToOriginal[row.virtualID]; entry != nil {
+				entry.persisted = true
+			}
 		}
+		s.mu.Unlock()
 		return nil
 	}
+	// Rows are serialized; release mu for the durable write. Entries can be
+	// touched meanwhile (a resolve refreshing lastSeen, a new copy linked),
+	// but not removed or re-homed: those paths take persistMu first. The
+	// mark-persisted pass below re-reads the live entries under mu.
+	s.mu.Unlock()
 	if err := s.writeBatchRows(primaryRows, additionalRows, liveRelations, images); err != nil {
 		// Same contract as the unbatched path: the mapping keeps resolving in this
 		// process and the durability loss is reported, never swallowed. The entries
@@ -519,20 +541,29 @@ func (s *IDStore) commitBatch(pending []idBatchRow, relations []resourceParentRo
 		}
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, row := range primaryRows {
-		entry := s.virtualToOriginal[row.virtualID]
-		entry.markPersisted(row.lastSeen)
+		if entry := s.virtualToOriginal[row.virtualID]; entry != nil {
+			entry.markPersisted(row.lastSeen)
+		}
 	}
 	for _, row := range additionalRows {
-		s.virtualToOriginal[row.virtualID].markAdditionalDurable(int(row.additionalIndex))
+		if entry := s.virtualToOriginal[row.virtualID]; entry != nil &&
+			int(row.additionalIndex) < len(entry.others) {
+			entry.markAdditionalDurable(int(row.additionalIndex))
+		}
 	}
 	for _, relation := range liveRelations {
 		s.putRelationLocked(resourceRelationKey{relation.kind, relation.serverID, relation.resourceID}, relation.parentID, true)
 	}
-	for key := range images {
-		entry := s.imageSources[key]
-		entry.persisted = true
-		s.imageSources[key] = entry
+	for key, row := range images {
+		entry, ok := s.imageSources[key]
+		if ok && entry.ServerID == row.serverID && entry.OriginalID == row.originalID &&
+			entry.UpdatedAt.UnixMilli() == row.updatedAt {
+			entry.persisted = true
+			s.imageSources[key] = entry
+		}
 	}
 	return nil
 }

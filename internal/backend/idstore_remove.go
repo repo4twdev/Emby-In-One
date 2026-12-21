@@ -31,6 +31,12 @@ func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore
 	if serverID == "" {
 		return nil
 	}
+	// persistMu first: a batch commit may have serialized rows from live
+	// entries and released mu for its SQLite write; removal must not
+	// interleave with that write or the commit could resurrect mappings
+	// for this server. Lock order: persistMu -> mu -> db.mu.
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

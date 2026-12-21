@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -78,11 +80,14 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// continuation, merged follower, fresh build) and how long the build
 	// itself took, so a slow page can be attributed without guessing.
 	listingStart := time.Now()
-	var slotWaitMs int64
+	var slotWaitMs, putMs, lookupMs int64
+	var viewTiming catalogBrowseViewTiming
 	logListing := func(mode string, buildMs int64, total int) {
 		if a.Logger != nil {
-			a.Logger.Infof("listing path=%s start=%d limit=%d mode=%s wait_ms=%d build_ms=%d total_ms=%d members=%d",
-				listing.Path, start, limit, mode, slotWaitMs, buildMs, time.Since(listingStart).Milliseconds(), total)
+			a.Logger.Infof("listing path=%s start=%d limit=%d mode=%s wait_ms=%d build_ms=%d put_ms=%d lookup_ms=%d sanitize_ms=%d persist_ms=%d encode_ms=%d write_ms=%d total_ms=%d members=%d",
+				listing.Path, start, limit, mode, slotWaitMs, buildMs, putMs, lookupMs,
+				viewTiming.sanitizeMs, viewTiming.persistMs, viewTiming.encodeMs, viewTiming.writeMs,
+				time.Since(listingStart).Milliseconds(), total)
 		}
 	}
 
@@ -95,7 +100,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			writeCatalogBrowseError(w, status)
 			return true
 		}
-		a.writeCatalogBrowseView(w, r, view)
+		viewTiming = a.writeCatalogBrowseView(w, r, view)
 		logListing("round", 0, view.Total)
 		return true
 	}
@@ -107,7 +112,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			logListing("implicit-"+catalogBrowseErrorKind(status), 0, 0)
 			writeCatalogBrowseError(w, status)
 		} else {
-			a.writeCatalogBrowseView(w, r, view)
+			viewTiming = a.writeCatalogBrowseView(w, r, view)
 			logListing("implicit", 0, view.Total)
 		}
 		return true
@@ -125,7 +130,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 	// first-page builds. Only complete rounds are reused; see
 	// LookupImplicitFresh.
 	if view, status := a.catalogBrowse.LookupImplicitFresh(request, start, limit, catalogBrowseFirstPageReuse); status == catalogBrowseOK {
-		a.writeCatalogBrowseView(w, r, view)
+		viewTiming = a.writeCatalogBrowseView(w, r, view)
 		logListing("build-reused", 0, view.Total)
 		return true
 	}
@@ -157,7 +162,7 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			writeCatalogBrowseError(w, status)
 			return true
 		}
-		a.writeCatalogBrowseView(w, r, view)
+		viewTiming = a.writeCatalogBrowseView(w, r, view)
 		logListing("build-follower", 0, view.Total)
 		return true
 	}
@@ -186,7 +191,9 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 			logListing("build-failed", buildMs, 0)
 			return true
 		}
+		putStart := time.Now()
 		snapshot, err = a.catalogBrowse.Put(request, freezeBrowseItems(items, stripPersonal), incomplete, "")
+		putMs = time.Since(putStart).Milliseconds()
 		if err != errCatalogBrowseBuildChanged || r.Context().Err() != nil {
 			break
 		}
@@ -212,13 +219,15 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 	complete(snapshot.id)
+	lookupStart := time.Now()
 	view, status := a.catalogBrowse.Lookup(snapshot.id, request, start, limit)
+	lookupMs = time.Since(lookupStart).Milliseconds()
 	if status != catalogBrowseOK {
 		logListing("build-"+catalogBrowseErrorKind(status), buildMs, 0)
 		writeCatalogBrowseError(w, status)
 		return true
 	}
-	a.writeCatalogBrowseView(w, r, view)
+	viewTiming = a.writeCatalogBrowseView(w, r, view)
 	logListing("build", buildMs, view.Total)
 	return true
 }
@@ -226,18 +235,49 @@ func (a *App) serveCatalogBrowseListing(w http.ResponseWriter, r *http.Request, 
 // writeCatalogBrowseView writes one frozen page after re-applying the current
 // user's personal state. The overlay is the only personal stage left: the round
 // itself holds no UserData.
-func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, view catalogBrowseView) {
+// catalogBrowseViewTiming splits the post-build page write so a slow listing
+// can be attributed: privacy overlay, mapping persistence, JSON encoding, or
+// the socket write to the client.
+type catalogBrowseViewTiming struct {
+	sanitizeMs int64
+	persistMs  int64
+	encodeMs   int64
+	writeMs    int64
+}
+
+func (a *App) writeCatalogBrowseView(w http.ResponseWriter, r *http.Request, view catalogBrowseView) catalogBrowseViewTiming {
+	var timing catalogBrowseViewTiming
+	stage := time.Now()
 	if !a.strictSanitizedUserDataItems(w, r, view.Items) {
-		return
+		timing.sanitizeMs = time.Since(stage).Milliseconds()
+		return timing
 	}
 	// A frozen page is a generic list exit too: its members are upstream DTOs, so
 	// a restricted viewer must not receive an upstream Path/DirectStreamUrl that a
 	// dedicated handler would have removed (review F-03).
 	a.sanitizeRestrictedItemMedia(r, view.Items)
+	timing.sanitizeMs = time.Since(stage).Milliseconds()
+	stage = time.Now()
 	if !a.persistPageOrUnavailable(w, view.Items) {
-		return
+		timing.persistMs = time.Since(stage).Milliseconds()
+		return timing
 	}
-	writeJSON(w, http.StatusOK, writeCatalogBrowsePage(w, view))
+	timing.persistMs = time.Since(stage).Milliseconds()
+	stage = time.Now()
+	payload := writeCatalogBrowsePage(w, view)
+	body, err := json.Marshal(payload)
+	timing.encodeMs = time.Since(stage).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "encode listing"})
+		return timing
+	}
+	stage = time.Now()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	timing.writeMs = time.Since(stage).Milliseconds()
+	return timing
 }
 
 // serveItemsListing answers one listing request from a frozen browse round when
