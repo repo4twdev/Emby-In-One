@@ -68,6 +68,9 @@ type handoffFailure struct {
 	Kind      string
 	Message   string
 	Retryable bool
+	// UpstreamStatus is diagnostic only (server log); it is never rendered
+	// into the client payload.
+	UpstreamStatus int
 }
 
 func writeHandoffError(w http.ResponseWriter, failure *handoffFailure) {
@@ -178,6 +181,10 @@ type handoffStream struct {
 	Provenance       *resourceQueryProvenance
 	Container        string
 	Filename         string
+	// DirectURL reports whether ResourceURL came from the upstream's own
+	// DirectStreamUrl (true) or the synthesized static fallback (false).
+	// Diagnostic only.
+	DirectURL bool
 }
 
 // handlePlaybackHandoffIssue issues one external link for one item.
@@ -403,6 +410,29 @@ func (a *App) handoffParentalFailure(r *http.Request, client *UpstreamClient, or
 	return &handoffFailure{Status: http.StatusForbidden, Kind: "handoff-forbidden", Message: "the content is restricted by parental policy"}
 }
 
+// handoffDeviceProfile is a permissive direct-play profile for external
+// players (Infuse, IINA, VLC and friends), which decode far more than the
+// browser profile. Without any profile some modified upstreams answer
+// PlaybackInfo with no DirectStreamUrl at all, leaving only the bare static
+// fallback path — which those same deployments then 404 for lack of the
+// credential/session parameters a real DirectStreamUrl carries.
+func handoffDeviceProfile() map[string]any {
+	return map[string]any{
+		"MaxStreamingBitrate": 120000000,
+		"DirectPlayProfiles": []map[string]any{
+			{"Container": "mkv,mp4,m4v,ts,m2ts,avi,wmv,flv,mov,webm,mpg,mpeg", "Type": "Video"},
+			{"Container": "mp3,flac,aac,m4a,ogg,wav,wma,opus", "Type": "Audio"},
+		},
+		"TranscodingProfiles": []map[string]any{},
+		"CodecProfiles":       []map[string]any{},
+		"SubtitleProfiles": []map[string]any{
+			{"Format": "srt", "Method": "External"},
+			{"Format": "ass", "Method": "External"},
+			{"Format": "vtt", "Method": "External"},
+		},
+	}
+}
+
 // negotiateHandoffStream asks the fixed instance for its direct-play answer with
 // server-managed parameters (no transcoding, no live stream) and validates that
 // exactly one frozen source can be served as a single file.
@@ -410,9 +440,13 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 	query := url.Values{}
 	setQueryValue(query, "UserId", target.Client.clientUserID())
 	body := map[string]any{
-		"UserId":             target.Client.clientUserID(),
-		"EnableTranscoding":  false,
-		"AutoOpenLiveStream": false,
+		"UserId":              target.Client.clientUserID(),
+		"EnableDirectPlay":    true,
+		"EnableDirectStream":  true,
+		"EnableTranscoding":   false,
+		"AutoOpenLiveStream":  false,
+		"MaxStreamingBitrate": 120000000,
+		"DeviceProfile":       handoffDeviceProfile(),
 	}
 	if target.SourceID != "" {
 		body["MediaSourceId"] = target.SourceID
@@ -471,6 +505,18 @@ func (a *App) negotiateHandoffStream(r *http.Request, reqCtx *RequestContext, ta
 			return handoffStream{}, handoffBindingError(err)
 		}
 	}
+	if a.Logger != nil {
+		// Query key names only, never values: enough to tell a credentialed
+		// DirectStreamUrl from the bare static fallback in the log.
+		keys := []string{}
+		if parsed, err := url.Parse(chosen.ResourceURL); err == nil {
+			for key := range parsed.Query() {
+				keys = append(keys, key)
+			}
+		}
+		a.Logger.Infof("handoff_stream server=%s container=%s direct_url=%v session=%v query_keys=%s",
+			target.ServerID, chosen.Container, chosen.DirectURL, session != "", strings.Join(keys, ","))
+	}
 	return chosen, nil
 }
 
@@ -499,8 +545,10 @@ func planHandoffStream(source map[string]any, client *UpstreamClient, originalIt
 		return handoffStream{}, false
 	}
 	var plan playbackDirectStream
+	direct := false
 	if directURL := playbackStringField(source, "DirectStreamUrl"); directURL != "" {
 		plan = planPlaybackDirectStream(source, directURL, client, originalItemID)
+		direct = true
 	} else if playbackBoolField(source, "SupportsDirectPlay") {
 		staticPath := "/Videos/" + originalItemID + "/stream." + container +
 			"?Static=true&MediaSourceId=" + url.QueryEscape(originalSourceID)
@@ -518,6 +566,7 @@ func planHandoffStream(source map[string]any, client *UpstreamClient, originalIt
 		Provenance:       plan.provenance,
 		Container:        container,
 		Filename:         "video." + container,
+		DirectURL:        direct,
 	}, true
 }
 
@@ -624,6 +673,16 @@ func (a *App) handlePlaybackHandoffMedia(w http.ResponseWriter, r *http.Request)
 	a.serveHandoffRead(w, r, reqCtx, client, owner, entry, token)
 }
 
+// logHandoffFailure records why a media read failed: kind, the status the
+// client saw and the upstream status behind it. No URL, ticket or credential.
+func (a *App) logHandoffFailure(entry playbackHandoffEntry, failure *handoffFailure) {
+	if a.Logger == nil || failure == nil {
+		return
+	}
+	a.Logger.Warnf("handoff_media_failed server=%s kind=%s status=%d upstream_status=%d",
+		entry.serverID, failure.Kind, failure.Status, failure.UpstreamStatus)
+}
+
 // serveHandoffProbe answers HEAD from the upstream's own HEAD answer. It reads the
 // frozen attempt but never activates, renews or reserves anything.
 func (a *App) serveHandoffProbe(w http.ResponseWriter, r *http.Request, reqCtx *RequestContext, client *UpstreamClient, owner playbackIdentityOwner, entry playbackHandoffEntry, token string) {
@@ -645,11 +704,13 @@ func (a *App) serveHandoffProbe(w http.ResponseWriter, r *http.Request, reqCtx *
 	boundCtx.ResourceQueryProvenance = entry.provenance.withKnownPrivate(entry.parentToken, token)
 	resp, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
 	if failure != nil {
+		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
 	defer resp.Body.Close()
 	if failure := handoffResponseGate(resp, entry.resourceURL); failure != nil {
+		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
@@ -695,11 +756,13 @@ func (a *App) serveHandoffRead(w http.ResponseWriter, r *http.Request, reqCtx *R
 	boundCtx.ResourceQueryProvenance = entry.provenance.withKnownPrivate(entry.parentToken, token)
 	resp, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
 	if failure != nil {
+		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
 	defer resp.Body.Close()
 	if failure := handoffResponseGate(resp, entry.resourceURL); failure != nil {
+		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
@@ -835,12 +898,12 @@ func handoffResponseGate(resp *http.Response, resourceURL string) *handoffFailur
 		return &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-failed", Message: "the upstream media request failed", Retryable: true}
 	}
 	if isRedirectStatus(resp.StatusCode) {
-		return &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-redirected", Message: "the upstream media answer is an unresolved redirect"}
+		return &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-redirected", Message: "the upstream media answer is an unresolved redirect", UpstreamStatus: resp.StatusCode}
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 	default:
-		return &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-failed", Message: "the upstream did not return media", Retryable: true}
+		return &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-failed", Message: "the upstream did not return media", Retryable: true, UpstreamStatus: resp.StatusCode}
 	}
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 		return nil

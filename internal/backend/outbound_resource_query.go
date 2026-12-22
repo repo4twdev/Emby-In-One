@@ -22,13 +22,13 @@ func prepareHopQuery(target *url.URL, trusted bool, token string, known ...strin
 // values are still removed (or, on a managed trusted route, refreshed), except
 // for an exact media URL credential explicitly delegated by a trusted response.
 func prepareHopQueryWithProvenance(target *url.URL, trusted bool, token string, provenance *resourceQueryProvenance, known ...string) error {
-	if target.RawQuery == "" {
-		return nil
-	}
 	if !provenance.matches(target) {
 		provenance = nil
 	}
-	fields := strings.Split(target.RawQuery, "&")
+	var fields []string
+	if target.RawQuery != "" {
+		fields = strings.Split(target.RawQuery, "&")
+	}
 	signed := false
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
@@ -42,8 +42,9 @@ func prepareHopQueryWithProvenance(target *url.URL, trusted bool, token string, 
 		}
 	}
 	managed := trusted && managedEmbyResourcePath(target.Path)
-	kept := make([]string, 0, len(fields))
+	kept := make([]string, 0, len(fields)+1)
 	changed := false
+	credentialPresent := false
 	for _, field := range fields {
 		key, value, _ := strings.Cut(field, "=")
 		decoded, _ := url.QueryUnescape(key)
@@ -51,6 +52,7 @@ func prepareHopQueryWithProvenance(target *url.URL, trusted bool, token string, 
 			kept = append(kept, field)
 			continue
 		}
+		credentialPresent = true
 		val, err := url.QueryUnescape(value)
 		if err != nil {
 			return hopQueryError("invalid-resource-query")
@@ -93,10 +95,38 @@ func prepareHopQueryWithProvenance(target *url.URL, trusted bool, token string, 
 			kept = append(kept, key+"="+url.QueryEscape(token))
 		}
 	}
+	// Some modified upstream deployments only accept their stream route with an
+	// api_key query credential and answer 404 to header auth alone. A handoff
+	// static fallback (or a DirectStreamUrl issued without a credential) then
+	// fails even though the same item plays through a credentialed resource
+	// URL. On a trusted, managed stream path with no credential field and no
+	// signature covering the query, install the current token the same way a
+	// stale credential above is refreshed. Signed queries stay byte-exact.
+	if trusted && token != "" && !credentialPresent && !signed && managedEmbyStreamPath(target.Path) {
+		kept = append(kept, "api_key="+url.QueryEscape(token))
+		changed = true
+	}
 	if changed {
 		target.RawQuery = strings.Join(kept, "&")
 	}
 	return nil
+}
+
+// managedEmbyStreamPath is managedEmbyResourcePath narrowed to the media
+// stream roots, where an absent api_key may be installed. Item API routes are
+// excluded: they authenticate by header and must not gain a query credential.
+func managedEmbyStreamPath(path string) bool {
+	path = strings.ToLower(path)
+	for _, root := range []string{"/videos/", "/audio/"} {
+		if at := strings.Index(path, root); at >= 0 {
+			rest := strings.TrimPrefix(path[at:], root)
+			id, tail, ok := strings.Cut(rest, "/")
+			if ok && id != "" && tail != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func managedEmbyResourcePath(path string) bool {
