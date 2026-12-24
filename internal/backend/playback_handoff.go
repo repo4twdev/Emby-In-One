@@ -702,13 +702,25 @@ func (a *App) serveHandoffProbe(w http.ResponseWriter, r *http.Request, reqCtx *
 	boundCtx := *reqCtx
 	boundCtx.Playback = &binding
 	boundCtx.ResourceQueryProvenance = entry.provenance.withKnownPrivate(entry.parentToken, token)
-	resp, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
+	resp, directDecision, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
 	if failure != nil {
 		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
 	defer resp.Body.Close()
+	if directDecision != nil && directDecision.Outcome == clientResourceExactURL {
+		// directRedirect opt-in: hand the proven external target to the
+		// external player; media bytes bypass this proxy and the ticket is
+		// left unactivated (a later request to this link re-fetches a fresh
+		// upstream redirect).
+		if a.Logger != nil {
+			a.Logger.Infof("direct_redirect server=%s exit=handoff status=%d", client.ID, resp.StatusCode)
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeClientResourceRedirect(w, resp, directDecision.URL, resp.StatusCode)
+		return
+	}
 	if failure := handoffResponseGate(resp, entry.resourceURL); failure != nil {
 		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
@@ -754,13 +766,25 @@ func (a *App) serveHandoffRead(w http.ResponseWriter, r *http.Request, reqCtx *R
 	boundCtx := *reqCtx
 	boundCtx.Playback = &binding
 	boundCtx.ResourceQueryProvenance = entry.provenance.withKnownPrivate(entry.parentToken, token)
-	resp, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
+	resp, directDecision, failure := a.fetchHandoffResource(r, client, &boundCtx, entry)
 	if failure != nil {
 		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
 		return
 	}
 	defer resp.Body.Close()
+	if directDecision != nil && directDecision.Outcome == clientResourceExactURL {
+		// directRedirect opt-in: hand the proven external target to the
+		// external player; media bytes bypass this proxy and the ticket is
+		// left unactivated (a later request to this link re-fetches a fresh
+		// upstream redirect).
+		if a.Logger != nil {
+			a.Logger.Infof("direct_redirect server=%s exit=handoff status=%d", client.ID, resp.StatusCode)
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeClientResourceRedirect(w, resp, directDecision.URL, resp.StatusCode)
+		return
+	}
 	if failure := handoffResponseGate(resp, entry.resourceURL); failure != nil {
 		a.logHandoffFailure(entry, failure)
 		writeHandoffError(w, failure)
@@ -858,24 +882,24 @@ func (a *App) validateHandoffBinding(r *http.Request, reqCtx *RequestContext, cl
 // fetchHandoffResource fetches the stored upstream target. The request carries the
 // pinned identity/auth snapshot and the stored resource provenance; the absolute
 // ticket deadline bounds the fetch (and therefore any long body read).
-func (a *App) fetchHandoffResource(r *http.Request, client *UpstreamClient, boundCtx *RequestContext, entry playbackHandoffEntry) (*http.Response, *handoffFailure) {
+func (a *App) fetchHandoffResource(r *http.Request, client *UpstreamClient, boundCtx *RequestContext, entry playbackHandoffEntry) (*http.Response, *clientResourceDecision, *handoffFailure) {
 	deadline := entry.createdAt.Add(playbackHandoffAbsoluteTTL)
 	if !time.Now().Before(deadline) {
-		return nil, &handoffFailure{Status: http.StatusGone, Kind: "handoff-ticket-expired", Message: "this playback link has expired; request a new one", Retryable: true}
+		return nil, nil, &handoffFailure{Status: http.StatusGone, Kind: "handoff-ticket-expired", Message: "this playback link has expired; request a new one", Retryable: true}
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
-	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(context.WithValue(ctx, requestContextKey{}, boundCtx)), client, entry.resourceURL)
+	resp, directDecision, err := a.fetchResourceRedirectAware(r.WithContext(context.WithValue(ctx, requestContextKey{}, boundCtx)), client, entry.resourceURL, a.directRedirectEffective(r, client))
 	if err != nil {
 		cancel()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-failed", Message: "the upstream media request did not complete", Retryable: true}
+			return nil, nil, &handoffFailure{Status: http.StatusBadGateway, Kind: "handoff-stream-failed", Message: "the upstream media request did not complete", Retryable: true}
 		}
-		return nil, handoffUpstreamError(err)
+		return nil, nil, handoffUpstreamError(err)
 	}
 	// The absolute deadline must also bound the streaming copy: closing the body
 	// releases the fetch context (and its timer) once the caller is done.
 	resp.Body = &handoffCancelBody{ReadCloser: resp.Body, cancel: cancel}
-	return resp, nil
+	return resp, directDecision, nil
 }
 
 // handoffCancelBody releases the fetch context when the response body is closed.

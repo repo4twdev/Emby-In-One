@@ -235,7 +235,7 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	// shared cancel func.
 	resourceCtx, cancelResource := context.WithCancel(r.Context())
 	defer cancelResource()
-	resp, err := a.fetchResourceFollowingRedirects(r.WithContext(resourceCtx), client, entry.ResourceURL)
+	resp, directDecision, err := a.fetchResourceRedirectAware(r.WithContext(resourceCtx), client, entry.ResourceURL, a.directRedirectEffective(r, client))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -253,10 +253,22 @@ func (a *App) serveStreamResource(w http.ResponseWriter, r *http.Request, virtua
 	}
 	defer resp.Body.Close()
 	if isRedirectStatus(resp.StatusCode) {
-		// fetchResourceFollowingRedirects already used the approved server-side
-		// follow for every hop; a still-unresolved redirect is a protocol failure.
-		// The upstream Location — and any HTML body that restates it with the
-		// shared credential — never reaches the client from a controlled route.
+		if directDecision != nil && directDecision.Outcome == clientResourceExactURL {
+			// directRedirect opt-in: the proven external target (own signature,
+			// no shared credential) goes to the client and media bytes bypass
+			// this proxy. Every later range request that returns to this
+			// controlled URL re-fetches a fresh upstream redirect.
+			if a.Logger != nil {
+				a.Logger.Infof("direct_redirect server=%s exit=stream-resource status=%d", client.ID, resp.StatusCode)
+			}
+			writeClientResourceRedirect(w, resp, directDecision.URL, resp.StatusCode)
+			return
+		}
+		// fetchResourceRedirectAware already used the approved server-side
+		// follow for every hop it was allowed to follow; a still-unresolved
+		// redirect is a protocol failure. The upstream Location — and any
+		// HTML body that restates it with the shared credential — never
+		// reaches the client from a controlled route without that decision.
 		writeJSON(w, http.StatusBadGateway, map[string]any{"message": "Failed to follow upstream redirect"})
 		return
 	}
@@ -368,6 +380,17 @@ func (c *UpstreamClient) fetchResourceRedirectTargetWithProvenance(ctx context.C
 // upstream credential headers on trusted hops. Explicit media URL delegation
 // remains single-hop. Range headers are preserved.
 func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamClient, rawURL string) (*http.Response, error) {
+	resp, _, err := a.fetchResourceRedirectAware(r, client, rawURL, false)
+	return resp, err
+}
+
+// fetchResourceRedirectAware is fetchResourceFollowingRedirects plus the
+// directRedirect opt-in: when direct is set, each redirect hop is decided
+// before following, and a proven external target stops the walk — the caller
+// hands that exact Location to the client instead of relaying bytes. Internal
+// or credential-carrying targets keep the approved server-side follow, and a
+// target the decision refuses is returned unresolved for the caller to fail.
+func (a *App) fetchResourceRedirectAware(r *http.Request, client *UpstreamClient, rawURL string, direct bool) (*http.Response, *clientResourceDecision, error) {
 	headers := client.identityHeaders(requestContextFrom(r.Context()), a.Identity)
 	for key, values := range streamRequestHeaders(r) {
 		headers[key] = values
@@ -382,8 +405,9 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 	provenance := requestContextResourceQueryProvenance(reqCtx)
 	resp, err := client.fetchResourceRedirectTargetWithProvenance(r.Context(), method, rawURL, headers, provenance)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var directDecision *clientResourceDecision
 	for hop := 0; isRedirectStatus(resp.StatusCode) && hop < maxStreamRedirectHops; hop++ {
 		location := resp.Header.Get("Location")
 		if location == "" {
@@ -397,11 +421,34 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 		if rerr != nil || abs == nil {
 			break
 		}
+		if direct {
+			decisionCtx := reqCtx
+			if reqCtx != nil {
+				copyCtx := *reqCtx
+				copyCtx.ResourceQueryProvenance = provenance
+				decisionCtx = &copyCtx
+			}
+			decision := a.decideStreamRedirect(r, client, decisionCtx, resp)
+			a.logClientResourceDecision(r, "stream-redirect", decision)
+			switch decision.Outcome {
+			case clientResourceExactURL:
+				directDecision = &decision
+				hop = maxStreamRedirectHops
+				continue
+			case clientResourceServerFollow, clientResourceLocalMedia:
+				// Approved internal follow below.
+			default:
+				// Refused target: return unresolved; the caller fails it
+				// without exposing the Location.
+				hop = maxStreamRedirectHops
+				continue
+			}
+		}
 		provenance = client.mediaRedirectProvenance(provenance, resp.Request, abs, reqCtx, true)
 		followed, ferr := client.fetchResourceRedirectTargetWithProvenance(r.Context(), method, abs.String(), headers, provenance)
 		if ferr != nil {
 			resp.Body.Close()
-			return nil, ferr
+			return nil, nil, ferr
 		}
 		resp.Body.Close()
 		resp = followed
@@ -411,5 +458,5 @@ func (a *App) fetchResourceFollowingRedirects(r *http.Request, client *UpstreamC
 		copyCtx.ResourceQueryProvenance = provenance.deriveRedirect(resp.Request.URL.String(), resourceQueryPrivateTokens(reqCtx, resp.Request.Header.Get("X-Emby-Token"))...)
 		resp.Request = resp.Request.WithContext(context.WithValue(resp.Request.Context(), requestContextKey{}, &copyCtx))
 	}
-	return resp, nil
+	return resp, directDecision, nil
 }

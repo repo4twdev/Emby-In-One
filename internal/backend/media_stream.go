@@ -186,6 +186,23 @@ func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, route streamRo
 	a.forwardStream(w, r, client, upstreamPath, query, rest, virtualItemID, originalID)
 }
 
+// directRedirectEffective reports whether this request may receive an
+// upstream media redirect directly instead of relayed bytes: the upstream
+// opted in (directRedirect) and the user is not parental-restricted. It is
+// consulted by every media exit — legacy stream route, strict playback,
+// controlled resource handle and external-player handoff — so the switch
+// means the same thing on the paths current clients actually use. The
+// redirect target itself still has to pass decideStreamRedirect: only a
+// proven external target with its own signature and no shared credential is
+// ever handed out.
+func (a *App) directRedirectEffective(r *http.Request, client *UpstreamClient) bool {
+	if client == nil || !client.ConfigSnapshot().DirectRedirect {
+		return false
+	}
+	maxR, blockUnrated := a.parentalPolicyFor(r)
+	return maxR == 0 && !blockUnrated
+}
+
 // forwardStream performs the upstream request and copies the response back,
 // rewriting HLS manifests so their URLs keep pointing at this proxy.
 func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *UpstreamClient, upstreamPath string, query url.Values, rest, virtualItemID, originalID string) {
@@ -257,13 +274,11 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 	// Redirect handling (plan §7.2 matrix). A restricted user is always proxied:
 	// the client never receives an upstream Location, so an external CDN link can
 	// only be relayed here. For an unrestricted user the configured switches
-	// decide whether a safe external redirect is handed to the player.
-	maxR, blockUnrated := a.parentalPolicyFor(r)
-	restricted := maxR > 0 || blockUnrated
-	directEffective := client.Config.DirectRedirect && !restricted
-	if reqCtx != nil && reqCtx.Playback != nil {
-		directEffective = false
-	}
+	// decide whether a safe external redirect is handed to the player. Strict
+	// playback attempts are no longer excluded: the decision layer only hands
+	// out a proven external target carrying its own signature, which needs no
+	// upstream identity from the browser or player.
+	directEffective := a.directRedirectEffective(r, client)
 	followEffective := client.Config.FollowRedirects
 	if isRedirectStatus(resp.StatusCode) {
 		// Every Location goes through the single client-URL decision. A proven
@@ -305,6 +320,9 @@ func (a *App) forwardStream(w http.ResponseWriter, r *http.Request, client *Upst
 				if directEffective {
 					// Proven target's own signature: keep the original URI bytes
 					// and never relay the upstream redirect's HTML body.
+					if a.Logger != nil {
+						a.Logger.Infof("direct_redirect server=%s exit=stream status=%d", client.ID, resp.StatusCode)
+					}
 					writeClientResourceRedirect(w, resp, decision.URL, resp.StatusCode)
 					return
 				}

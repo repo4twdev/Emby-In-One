@@ -83,5 +83,7 @@ func (a *App) proxyStrictPlaybackStream(w http.ResponseWriter, r *http.Request, 
 	rest = resolveMediaSourceInPathForServer(rest, a.IDStore, client.ID, original)
 	// Strict attempts stay proxied even when native requests use direct mode:
 	// browser-direct fetches cannot present the selected upstream identity.
+	// The directRedirect opt-in is separate: forwardStream may hand out a
+	// proven external redirect whose own signature needs no identity.
 	a.forwardStream(w, r, client, route.pathPrefix+"/"+original+"/"+rest, query, rest, item, original)
 }
